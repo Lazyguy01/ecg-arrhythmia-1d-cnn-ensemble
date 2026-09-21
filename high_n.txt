@@ -1,0 +1,608 @@
+# This Python 3 environment comes with many helpful analytics libraries installed
+# It is defined by the kaggle/python Docker image: https://github.com/kaggle/docker-python
+# For example, here's several helpful packages to load
+
+import numpy as np # linear algebra
+import pandas as pd # data processing, CSV file I/O (e.g. pd.read_csv)
+
+# Input data files are available in the read-only "../input/" directory
+# For example, running this (by clicking run or pressing Shift+Enter) will list all files under the input directory
+
+import os
+for dirname, _, filenames in os.walk('/kaggle/input'):
+    for filename in filenames:
+        print(os.path.join(dirname, filename))
+
+# You can write up to 20GB to the current directory (/kaggle/working/) that gets preserved as output when you create a version using "Save & Run All" 
+# You can also write temporary files to /kaggle/temp/, but they won't be saved outside of the current session
+
+# Use the kagglehub client library to attach Kaggle resources like competitions, datasets, and models to your session
+# Learn more about kagglehub: https://github.com/Kaggle/kagglehub/blob/main/README.md
+
+import kagglehub
+# kagglehub.dataset_download('<owner>/<dataset-slug>')
+/kaggle/input/competitions/nppe-2-t-2-26-ecg-heartbeat-arrhythmia-classification/nppe2_dataset/sample_submission.csv
+/kaggle/input/competitions/nppe-2-t-2-26-ecg-heartbeat-arrhythmia-classification/nppe2_dataset/train.csv
+/kaggle/input/competitions/nppe-2-t-2-26-ecg-heartbeat-arrhythmia-classification/nppe2_dataset/test.csv
+#!/usr/bin/env python3
+"""
+NPPE2 ECG classification: PyTorch model trained from scratch.
+
+"""
+
+from __future__ import annotations
+
+import gc
+import math
+import os
+import random
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from sklearn.metrics import f1_score
+from sklearn.model_selection import StratifiedKFold
+from sklearn.preprocessing import StandardScaler
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+
+
+KAGGLE_DATA_DIR = Path(
+    "/kaggle/input/competitions/nppe-2-t-2-26-ecg-heartbeat-arrhythmia-classification/nppe2_dataset"
+)
+LOCAL_DATA_DIR = Path(
+    "nppe-2-t-2-26-ecg-heartbeat-arrhythmia-classification/nppe2_dataset"
+)
+DATA_DIR = KAGGLE_DATA_DIR if KAGGLE_DATA_DIR.exists() else LOCAL_DATA_DIR
+OUT_PATH = Path("submission.csv")
+
+SEED = 42
+N_FOLDS = 5
+EPOCHS = 45
+BATCH_SIZE = 512
+LR = 8.0e-4
+WEIGHT_DECAY = 2e-4
+PATIENCE = 9
+FINAL_SEEDS = [42, 2026, 777]
+
+SIG_COLS = [f"sig_{i}" for i in range(250)]
+RR_COLS = ["pre_rr", "post_rr", "rr_ratio"]
+N_CLASSES = 4
+
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = True
+
+
+def log(s: str) -> None:
+    print(s, flush=True)
+
+
+def make_arrays(train: pd.DataFrame, test: pd.DataFrame):
+    x_sig = train[SIG_COLS].to_numpy(np.float32)
+    xt_sig = test[SIG_COLS].to_numpy(np.float32)
+    x_sig = np.nan_to_num(x_sig, nan=0.0, posinf=0.0, neginf=0.0)
+    xt_sig = np.nan_to_num(xt_sig, nan=0.0, posinf=0.0, neginf=0.0)
+
+    # Per-beat normalization preserves morphology and removes baseline/amplitude drift.
+    mu = x_sig.mean(axis=1, keepdims=True)
+    sd = x_sig.std(axis=1, keepdims=True) + 1e-6
+    x_sig = (x_sig - mu) / sd
+
+    mu_t = xt_sig.mean(axis=1, keepdims=True)
+    sd_t = xt_sig.std(axis=1, keepdims=True) + 1e-6
+    xt_sig = (xt_sig - mu_t) / sd_t
+
+    x_rr = train[RR_COLS].to_numpy(np.float32)
+    xt_rr = test[RR_COLS].to_numpy(np.float32)
+    x_rr = np.nan_to_num(x_rr, nan=0.0, posinf=0.0, neginf=0.0)
+    xt_rr = np.nan_to_num(xt_rr, nan=0.0, posinf=0.0, neginf=0.0)
+
+    rr_scaler = StandardScaler()
+    x_rr = rr_scaler.fit_transform(x_rr).astype(np.float32)
+    xt_rr = rr_scaler.transform(xt_rr).astype(np.float32)
+
+    y = train["label"].to_numpy(np.int64)
+    return x_sig, x_rr, y, xt_sig, xt_rr
+
+
+class ECGDataset(Dataset):
+    def __init__(self, sig, rr, y=None, augment=False):
+        self.sig = sig.astype(np.float32)
+        self.rr = rr.astype(np.float32)
+        self.y = y
+        self.augment = augment
+
+    def __len__(self):
+        return len(self.sig)
+
+    def __getitem__(self, idx):
+        x = self.sig[idx].copy()
+        rr = self.rr[idx]
+
+        if self.augment:
+            # Small scratch-training augmentations only from current sample.
+            if random.random() < 0.55:
+                x += np.random.normal(0.0, 0.025, size=x.shape).astype(np.float32)
+            if random.random() < 0.35:
+                x *= np.float32(np.random.uniform(0.90, 1.10))
+            if random.random() < 0.25:
+                shift = random.randint(-4, 4)
+                x = np.roll(x, shift)
+
+        x = torch.from_numpy(x[None, :])
+        rr = torch.from_numpy(rr)
+        if self.y is None:
+            return x, rr
+        return x, rr, torch.tensor(self.y[idx], dtype=torch.long)
+
+
+class ResBlock1D(nn.Module):
+    def __init__(self, channels: int, kernel: int, dilation: int, dropout: float):
+        super().__init__()
+        pad = dilation * (kernel // 2)
+        self.net = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel, padding=pad, dilation=dilation, bias=False),
+            nn.BatchNorm1d(channels),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Conv1d(channels, channels, kernel, padding=pad, dilation=dilation, bias=False),
+            nn.BatchNorm1d(channels),
+        )
+        self.act = nn.SiLU()
+
+    def forward(self, x):
+        return self.act(x + self.net(x))
+
+
+class ECGNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv1d(1, 64, 9, padding=4, bias=False),
+            nn.BatchNorm1d(64),
+            nn.SiLU(),
+        )
+        self.blocks = nn.Sequential(
+            ResBlock1D(64, 7, 1, 0.08),
+            ResBlock1D(64, 7, 2, 0.08),
+            ResBlock1D(64, 5, 4, 0.08),
+            nn.Conv1d(64, 128, 5, stride=2, padding=2, bias=False),
+            nn.BatchNorm1d(128),
+            nn.SiLU(),
+            ResBlock1D(128, 5, 1, 0.10),
+            ResBlock1D(128, 5, 2, 0.10),
+            ResBlock1D(128, 3, 4, 0.10),
+            nn.Conv1d(128, 192, 5, stride=2, padding=2, bias=False),
+            nn.BatchNorm1d(192),
+            nn.SiLU(),
+            ResBlock1D(192, 3, 1, 0.12),
+            ResBlock1D(192, 3, 2, 0.12),
+        )
+        self.rr_mlp = nn.Sequential(
+            nn.Linear(3, 32),
+            nn.BatchNorm1d(32),
+            nn.SiLU(),
+            nn.Dropout(0.12),
+            nn.Linear(32, 32),
+            nn.SiLU(),
+        )
+        self.head = nn.Sequential(
+            nn.Linear(192 * 2 + 32, 192),
+            nn.BatchNorm1d(192),
+            nn.SiLU(),
+            nn.Dropout(0.25),
+            nn.Linear(192, 64),
+            nn.SiLU(),
+            nn.Dropout(0.15),
+            nn.Linear(64, N_CLASSES),
+        )
+
+    def forward(self, sig, rr):
+        x = self.stem(sig)
+        x = self.blocks(x)
+        avg = F.adaptive_avg_pool1d(x, 1).squeeze(-1)
+        mx = F.adaptive_max_pool1d(x, 1).squeeze(-1)
+        r = self.rr_mlp(rr)
+        return self.head(torch.cat([avg, mx, r], dim=1))
+
+
+class FocalLoss(nn.Module):
+    def __init__(self, weight=None, gamma=1.5):
+        super().__init__()
+        self.register_buffer("weight", weight if weight is not None else None)
+        self.gamma = gamma
+
+    def forward(self, logits, target):
+        ce_unweighted = F.cross_entropy(logits, target, reduction="none")
+        pt = torch.exp(-ce_unweighted).clamp(1e-5, 1.0)
+        focal = ((1.0 - pt) ** self.gamma) * ce_unweighted
+        if self.weight is not None:
+            focal = focal * self.weight[target]
+        return focal.mean()
+
+
+def macro_f1_from_logits(logits, y, multipliers=None):
+    p = torch.softmax(torch.tensor(logits), dim=1).numpy()
+    if multipliers is not None:
+        p = p * multipliers
+    return f1_score(y, p.argmax(1), average="macro")
+
+
+def tune_multipliers(y, proba):
+    best_m = np.ones(4, dtype=np.float32)
+    best = f1_score(y, proba.argmax(1), average="macro")
+    grids = [
+        np.linspace(0.85, 1.15, 7),
+        np.linspace(0.80, 2.30, 16),
+        np.linspace(0.85, 1.25, 9),
+        np.linspace(0.80, 4.50, 20),
+    ]
+    for a in grids[0]:
+        for b in grids[1]:
+            for c in grids[2]:
+                for d in grids[3]:
+                    m = np.array([a, b, c, d], dtype=np.float32)
+                    s = f1_score(y, (proba * m).argmax(1), average="macro")
+                    if s > best:
+                        best = s
+                        best_m = m
+    return best, best_m
+
+
+def train_one_fold(x_sig, x_rr, y, trn_idx, val_idx, seed):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    seed_everything(seed)
+
+    counts = np.bincount(y[trn_idx], minlength=N_CLASSES).astype(np.float32)
+    cls_w = counts.sum() / (N_CLASSES * counts)
+    cls_w = np.sqrt(cls_w)
+    cls_w = np.clip(cls_w, 0.8, 6.0).astype(np.float32)
+    loss_w = torch.tensor(cls_w, device=device)
+
+    sample_w = np.sqrt(cls_w[y[trn_idx]]).astype(np.float64)
+    sampler = WeightedRandomSampler(sample_w, num_samples=len(sample_w), replacement=True)
+
+    tr_ds = ECGDataset(x_sig[trn_idx], x_rr[trn_idx], y[trn_idx], augment=True)
+    va_ds = ECGDataset(x_sig[val_idx], x_rr[val_idx], y[val_idx], augment=False)
+    tr_dl = DataLoader(tr_ds, batch_size=BATCH_SIZE, sampler=sampler, num_workers=2, pin_memory=True)
+    va_dl = DataLoader(va_ds, batch_size=BATCH_SIZE * 2, shuffle=False, num_workers=2, pin_memory=True)
+
+    model = ECGNet().to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    steps = EPOCHS * len(tr_dl)
+    sched = torch.optim.lr_scheduler.OneCycleLR(
+        opt, max_lr=LR, total_steps=steps, pct_start=0.12, div_factor=10, final_div_factor=80
+    )
+    crit = FocalLoss(weight=loss_w, gamma=1.0)
+
+    best_f1 = -1.0
+    best_state = None
+    bad = 0
+
+    for epoch in range(1, EPOCHS + 1):
+        model.train()
+        total = 0.0
+        for xb, rb, yb in tr_dl:
+            xb = xb.to(device, non_blocking=True)
+            rb = rb.to(device, non_blocking=True)
+            yb = yb.to(device, non_blocking=True)
+            opt.zero_grad(set_to_none=True)
+            logits = model(xb, rb)
+            loss = crit(logits, yb)
+            if not torch.isfinite(loss):
+                raise RuntimeError("Non-finite loss. Check input preprocessing and learning rate.")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 4.0)
+            opt.step()
+            sched.step()
+            total += loss.item() * len(yb)
+
+        model.eval()
+        logits = []
+        with torch.no_grad():
+            for xb, rb, _ in va_dl:
+                xb = xb.to(device, non_blocking=True)
+                rb = rb.to(device, non_blocking=True)
+                logits.append(model(xb, rb).float().cpu())
+        logits = torch.cat(logits).numpy()
+        proba = torch.softmax(torch.tensor(logits), dim=1).numpy()
+        f1 = f1_score(y[val_idx], proba.argmax(1), average="macro")
+        log(f"epoch={epoch:02d} loss={total / len(tr_ds):.5f} val_macro_f1={f1:.6f}")
+
+        if f1 > best_f1:
+            best_f1 = f1
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            bad = 0
+        else:
+            bad += 1
+            if bad >= PATIENCE:
+                break
+
+    if best_state is None:
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    model.load_state_dict(best_state)
+    model.eval()
+    logits = []
+    with torch.no_grad():
+        for xb, rb, _ in va_dl:
+            xb = xb.to(device, non_blocking=True)
+            rb = rb.to(device, non_blocking=True)
+            logits.append(model(xb, rb).float().cpu())
+    proba = torch.softmax(torch.cat(logits), dim=1).numpy().astype(np.float32)
+    return model, proba, best_f1
+
+
+def predict_model(model, x_sig, x_rr):
+    device = next(model.parameters()).device
+    ds = ECGDataset(x_sig, x_rr, None, augment=False)
+    dl = DataLoader(ds, batch_size=BATCH_SIZE * 2, shuffle=False, num_workers=2, pin_memory=True)
+    model.eval()
+    out = []
+    with torch.no_grad():
+        for xb, rb in dl:
+            xb = xb.to(device, non_blocking=True)
+            rb = rb.to(device, non_blocking=True)
+            out.append(torch.softmax(model(xb, rb).float().cpu(), dim=1))
+    return torch.cat(out).numpy().astype(np.float32)
+
+
+def main():
+    seed_everything(SEED)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    log(f"device={device}")
+
+    train = pd.read_csv(DATA_DIR / "train.csv")
+    test = pd.read_csv(DATA_DIR / "test.csv")
+    test_ids = test["id"].copy()
+    x_sig, x_rr, y, xt_sig, xt_rr = make_arrays(train, test)
+    log(f"train={x_sig.shape} test={xt_sig.shape} labels={np.bincount(y).tolist()}")
+    del train, test
+    gc.collect()
+
+    skf = StratifiedKFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
+    oof = np.zeros((len(y), N_CLASSES), dtype=np.float32)
+    test_proba = np.zeros((len(xt_sig), N_CLASSES), dtype=np.float32)
+
+    for fold, (trn_idx, val_idx) in enumerate(skf.split(x_sig, y), 1):
+        log(f"\nFOLD {fold}/{N_FOLDS}")
+        model, p_val, best_f1 = train_one_fold(
+            x_sig, x_rr, y, trn_idx, val_idx, FINAL_SEEDS[(fold - 1) % len(FINAL_SEEDS)] + fold
+        )
+        oof[val_idx] = p_val
+        test_proba += predict_model(model, xt_sig, xt_rr) / N_FOLDS
+        log(f"fold_best_macro_f1={best_f1:.6f}")
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    raw = f1_score(y, oof.argmax(1), average="macro")
+    tuned, mult = tune_multipliers(y, oof)
+    log(f"\nOOF argmax macro_f1={raw:.6f}")
+    log(f"OOF tuned  macro_f1={tuned:.6f}")
+    log(f"multipliers={mult.tolist()}")
+
+    pred = (test_proba * mult).argmax(1).astype(int)
+    sub = pd.DataFrame({"id": test_ids, "label": pred})
+    sub.to_csv(OUT_PATH, index=False)
+    log(f"wrote={OUT_PATH}")
+    log(f"label_counts={sub['label'].value_counts().sort_index().to_dict()}")
+
+
+if __name__ == "__main__":
+    main()
+device=cuda
+train=(71748, 250) test=(68914, 250) labels=[45000, 3599, 22552, 597]
+
+FOLD 1/5
+epoch=01 loss=0.65046 val_macro_f1=0.637534
+epoch=02 loss=0.25580 val_macro_f1=0.823007
+epoch=03 loss=0.11105 val_macro_f1=0.789437
+epoch=04 loss=0.08195 val_macro_f1=0.807885
+epoch=05 loss=0.06619 val_macro_f1=0.880432
+epoch=06 loss=0.05668 val_macro_f1=0.868744
+epoch=07 loss=0.03985 val_macro_f1=0.771557
+epoch=08 loss=0.03626 val_macro_f1=0.913066
+epoch=09 loss=0.03835 val_macro_f1=0.900102
+epoch=10 loss=0.03457 val_macro_f1=0.878648
+epoch=11 loss=0.02823 val_macro_f1=0.880150
+epoch=12 loss=0.02437 val_macro_f1=0.918348
+epoch=13 loss=0.02509 val_macro_f1=0.904197
+epoch=14 loss=0.01963 val_macro_f1=0.887066
+epoch=15 loss=0.02391 val_macro_f1=0.848263
+epoch=16 loss=0.02215 val_macro_f1=0.911462
+epoch=17 loss=0.01451 val_macro_f1=0.930853
+epoch=18 loss=0.01276 val_macro_f1=0.932063
+epoch=19 loss=0.01653 val_macro_f1=0.928895
+epoch=20 loss=0.01456 val_macro_f1=0.895149
+epoch=21 loss=0.01354 val_macro_f1=0.912757
+epoch=22 loss=0.02472 val_macro_f1=0.920114
+epoch=23 loss=0.01343 val_macro_f1=0.916508
+epoch=24 loss=0.00973 val_macro_f1=0.927195
+epoch=25 loss=0.01187 val_macro_f1=0.910700
+epoch=26 loss=0.00929 val_macro_f1=0.927046
+epoch=27 loss=0.00684 val_macro_f1=0.933317
+epoch=28 loss=0.00727 val_macro_f1=0.939030
+epoch=29 loss=0.00683 val_macro_f1=0.933775
+epoch=30 loss=0.00652 val_macro_f1=0.927524
+epoch=31 loss=0.00478 val_macro_f1=0.913218
+epoch=32 loss=0.00558 val_macro_f1=0.929693
+epoch=33 loss=0.00457 val_macro_f1=0.937911
+epoch=34 loss=0.00329 val_macro_f1=0.938689
+epoch=35 loss=0.00316 val_macro_f1=0.939160
+epoch=36 loss=0.00281 val_macro_f1=0.939145
+epoch=37 loss=0.00334 val_macro_f1=0.937703
+epoch=38 loss=0.00251 val_macro_f1=0.939061
+epoch=39 loss=0.00235 val_macro_f1=0.938199
+epoch=40 loss=0.00211 val_macro_f1=0.940420
+epoch=41 loss=0.00240 val_macro_f1=0.939382
+epoch=42 loss=0.00191 val_macro_f1=0.941093
+epoch=43 loss=0.00226 val_macro_f1=0.939646
+epoch=44 loss=0.00202 val_macro_f1=0.941208
+epoch=45 loss=0.00176 val_macro_f1=0.940135
+fold_best_macro_f1=0.941208
+
+FOLD 2/5
+epoch=01 loss=0.66514 val_macro_f1=0.558112
+epoch=02 loss=0.27595 val_macro_f1=0.786702
+epoch=03 loss=0.12055 val_macro_f1=0.818600
+epoch=04 loss=0.08749 val_macro_f1=0.858387
+epoch=05 loss=0.07273 val_macro_f1=0.839390
+epoch=06 loss=0.05499 val_macro_f1=0.811179
+epoch=07 loss=0.05248 val_macro_f1=0.872331
+epoch=08 loss=0.04332 val_macro_f1=0.920357
+epoch=09 loss=0.03298 val_macro_f1=0.884457
+epoch=10 loss=0.03068 val_macro_f1=0.869094
+epoch=11 loss=0.02500 val_macro_f1=0.856295
+epoch=12 loss=0.03208 val_macro_f1=0.929652
+epoch=13 loss=0.02471 val_macro_f1=0.851446
+epoch=14 loss=0.03981 val_macro_f1=0.897842
+epoch=15 loss=0.02272 val_macro_f1=0.875866
+epoch=16 loss=0.02078 val_macro_f1=0.855926
+epoch=17 loss=0.01681 val_macro_f1=0.899257
+epoch=18 loss=0.01428 val_macro_f1=0.926107
+epoch=19 loss=0.01280 val_macro_f1=0.914163
+epoch=20 loss=0.01451 val_macro_f1=0.929975
+epoch=21 loss=0.01323 val_macro_f1=0.906485
+epoch=22 loss=0.01084 val_macro_f1=0.935996
+epoch=23 loss=0.01245 val_macro_f1=0.923093
+epoch=24 loss=0.01141 val_macro_f1=0.920239
+epoch=25 loss=0.01271 val_macro_f1=0.930578
+epoch=26 loss=0.00846 val_macro_f1=0.919380
+epoch=27 loss=0.00993 val_macro_f1=0.915020
+epoch=28 loss=0.00769 val_macro_f1=0.942146
+epoch=29 loss=0.00698 val_macro_f1=0.932172
+epoch=30 loss=0.00546 val_macro_f1=0.908858
+epoch=31 loss=0.00615 val_macro_f1=0.938971
+epoch=32 loss=0.00662 val_macro_f1=0.925466
+epoch=33 loss=0.00576 val_macro_f1=0.929957
+epoch=34 loss=0.00421 val_macro_f1=0.945000
+epoch=35 loss=0.00409 val_macro_f1=0.938406
+epoch=36 loss=0.00316 val_macro_f1=0.936494
+epoch=37 loss=0.00290 val_macro_f1=0.934366
+epoch=38 loss=0.00317 val_macro_f1=0.941219
+epoch=39 loss=0.00309 val_macro_f1=0.936115
+epoch=40 loss=0.00199 val_macro_f1=0.938328
+epoch=41 loss=0.00237 val_macro_f1=0.943708
+epoch=42 loss=0.00245 val_macro_f1=0.942319
+epoch=43 loss=0.00209 val_macro_f1=0.943469
+fold_best_macro_f1=0.945000
+
+FOLD 3/5
+epoch=01 loss=0.63506 val_macro_f1=0.665689
+epoch=02 loss=0.24325 val_macro_f1=0.804418
+epoch=03 loss=0.11650 val_macro_f1=0.706567
+epoch=04 loss=0.08803 val_macro_f1=0.833884
+epoch=05 loss=0.06988 val_macro_f1=0.834074
+epoch=06 loss=0.05989 val_macro_f1=0.897328
+epoch=07 loss=0.04109 val_macro_f1=0.735508
+epoch=08 loss=0.04236 val_macro_f1=0.865998
+epoch=09 loss=0.03496 val_macro_f1=0.813706
+epoch=10 loss=0.02974 val_macro_f1=0.835923
+epoch=11 loss=0.03146 val_macro_f1=0.902792
+epoch=12 loss=0.02456 val_macro_f1=0.908753
+epoch=13 loss=0.01829 val_macro_f1=0.900712
+epoch=14 loss=0.02545 val_macro_f1=0.859285
+epoch=15 loss=0.01772 val_macro_f1=0.877261
+epoch=16 loss=0.02030 val_macro_f1=0.795201
+epoch=17 loss=0.02683 val_macro_f1=0.916544
+epoch=18 loss=0.01821 val_macro_f1=0.902266
+epoch=19 loss=0.01323 val_macro_f1=0.923477
+epoch=20 loss=0.01476 val_macro_f1=0.907106
+epoch=21 loss=0.02035 val_macro_f1=0.907246
+epoch=22 loss=0.01332 val_macro_f1=0.921667
+epoch=23 loss=0.00998 val_macro_f1=0.917333
+epoch=24 loss=0.01031 val_macro_f1=0.919535
+epoch=25 loss=0.00810 val_macro_f1=0.920514
+epoch=26 loss=0.00814 val_macro_f1=0.902917
+epoch=27 loss=0.00773 val_macro_f1=0.888397
+epoch=28 loss=0.00663 val_macro_f1=0.922434
+fold_best_macro_f1=0.923477
+
+FOLD 4/5
+epoch=01 loss=0.66849 val_macro_f1=0.661287
+epoch=02 loss=0.26629 val_macro_f1=0.769387
+epoch=03 loss=0.11006 val_macro_f1=0.825154
+epoch=04 loss=0.08585 val_macro_f1=0.874700
+epoch=05 loss=0.06884 val_macro_f1=0.799515
+epoch=06 loss=0.05759 val_macro_f1=0.814229
+epoch=07 loss=0.05594 val_macro_f1=0.837948
+epoch=08 loss=0.03942 val_macro_f1=0.900822
+epoch=09 loss=0.03071 val_macro_f1=0.915521
+epoch=10 loss=0.02743 val_macro_f1=0.855755
+epoch=11 loss=0.03174 val_macro_f1=0.909543
+epoch=12 loss=0.03022 val_macro_f1=0.857024
+epoch=13 loss=0.02184 val_macro_f1=0.866600
+epoch=14 loss=0.02115 val_macro_f1=0.891629
+epoch=15 loss=0.01583 val_macro_f1=0.926136
+epoch=16 loss=0.01424 val_macro_f1=0.827203
+epoch=17 loss=0.01880 val_macro_f1=0.919689
+epoch=18 loss=0.01473 val_macro_f1=0.897657
+epoch=19 loss=0.01251 val_macro_f1=0.896918
+epoch=20 loss=0.01788 val_macro_f1=0.915447
+epoch=21 loss=0.01444 val_macro_f1=0.923489
+epoch=22 loss=0.01063 val_macro_f1=0.915826
+epoch=23 loss=0.00896 val_macro_f1=0.927674
+epoch=24 loss=0.00958 val_macro_f1=0.907229
+epoch=25 loss=0.00806 val_macro_f1=0.923213
+epoch=26 loss=0.00776 val_macro_f1=0.934064
+epoch=27 loss=0.00966 val_macro_f1=0.915501
+epoch=28 loss=0.00622 val_macro_f1=0.920412
+epoch=29 loss=0.00525 val_macro_f1=0.933697
+epoch=30 loss=0.00548 val_macro_f1=0.928989
+epoch=31 loss=0.00519 val_macro_f1=0.927489
+epoch=32 loss=0.00359 val_macro_f1=0.926430
+epoch=33 loss=0.00338 val_macro_f1=0.930907
+epoch=34 loss=0.00435 val_macro_f1=0.929311
+epoch=35 loss=0.00302 val_macro_f1=0.924377
+fold_best_macro_f1=0.934064
+
+FOLD 5/5
+epoch=01 loss=0.66860 val_macro_f1=0.643980
+epoch=02 loss=0.25986 val_macro_f1=0.788995
+epoch=03 loss=0.11319 val_macro_f1=0.793903
+epoch=04 loss=0.08962 val_macro_f1=0.761021
+epoch=05 loss=0.07327 val_macro_f1=0.793669
+epoch=06 loss=0.06145 val_macro_f1=0.800305
+epoch=07 loss=0.04698 val_macro_f1=0.896799
+epoch=08 loss=0.03764 val_macro_f1=0.884239
+epoch=09 loss=0.03207 val_macro_f1=0.817258
+epoch=10 loss=0.03798 val_macro_f1=0.825096
+epoch=11 loss=0.02790 val_macro_f1=0.861502
+epoch=12 loss=0.02470 val_macro_f1=0.904179
+epoch=13 loss=0.02082 val_macro_f1=0.865111
+epoch=14 loss=0.02353 val_macro_f1=0.881352
+epoch=15 loss=0.02788 val_macro_f1=0.903954
+epoch=16 loss=0.01731 val_macro_f1=0.918604
+epoch=17 loss=0.01688 val_macro_f1=0.906303
+epoch=18 loss=0.01637 val_macro_f1=0.913398
+epoch=19 loss=0.01477 val_macro_f1=0.924246
+epoch=20 loss=0.01135 val_macro_f1=0.916597
+epoch=21 loss=0.01408 val_macro_f1=0.918630
+epoch=22 loss=0.01049 val_macro_f1=0.912530
+epoch=23 loss=0.00919 val_macro_f1=0.931494
+epoch=24 loss=0.01127 val_macro_f1=0.881010
+epoch=25 loss=0.01381 val_macro_f1=0.927718
+epoch=26 loss=0.00812 val_macro_f1=0.935516
+epoch=27 loss=0.00703 val_macro_f1=0.924676
+epoch=28 loss=0.00636 val_macro_f1=0.931403
+epoch=29 loss=0.00635 val_macro_f1=0.922976
+epoch=30 loss=0.00551 val_macro_f1=0.931067
+epoch=31 loss=0.00575 val_macro_f1=0.926450
+epoch=32 loss=0.00550 val_macro_f1=0.929309
+epoch=33 loss=0.00501 val_macro_f1=0.925342
+epoch=34 loss=0.00450 val_macro_f1=0.928319
+epoch=35 loss=0.00304 val_macro_f1=0.925983
+fold_best_macro_f1=0.935516
+
+OOF argmax macro_f1=0.935707
+OOF tuned  macro_f1=0.937456
+multipliers=[1.149999976158142, 0.800000011920929, 0.8500000238418579, 0.800000011920929]
+wrote=submission.csv
+label_counts={0: 60842, 1: 1094, 2: 6757, 3: 221}
